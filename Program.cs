@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -17,6 +18,8 @@ namespace ClipLite
         [STAThread]
         static void Main()
         {
+            UiTheme.EnableDpiAwareness();
+
             bool firstInstance;
             _mutex = new System.Threading.Mutex(true, "ClipLite-Singleton-Mutex", out firstInstance);
 
@@ -42,8 +45,12 @@ namespace ClipLite
 
     public class ClipLiteContext : ApplicationContext
     {
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
         private NotifyIcon _trayIcon;
         private HistoryForm _historyForm;
+        private PreviewForm _previewForm;
         private ClipboardMonitor _clipboardMonitor;
         private HotkeyManager _hotkeyManager;
         private SafeStorage _storage;
@@ -53,47 +60,32 @@ namespace ClipLite
         private bool _paused;
         private bool _hotkeyRegistered;
         private Icon _appIcon;
+        private IntPtr _previousForegroundWindow;
 
         public ClipLiteContext()
         {
             CreateAppIcon();
 
-            // ── Initialize storage ──
             _storage = new SafeStorage();
-
-            // ── Load settings ──
             _settings = ClipLiteSettings.Load();
+            UiTheme.ApplyTheme(_settings.ThemeMode);
+            SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
-            // The key must be in place before Load(): encrypted histories can only be
-            // decoded with it, and setting it afterwards made them unreadable.
             _storage.EncryptionKey = _settings.EnableEncryption ? _settings.EncryptionKey : "";
 
-            // V1 → V2 migration
             if (_storage.HasV1Data())
-            {
-                var migrated = _storage.MigrateFromV1();
-                if (migrated != null)
-                {
-                    // Migration successful
-                }
-            }
+                _storage.MigrateFromV1();
 
             var savedEntries = _storage.Load();
 
-            // A failed load means the on-disk history is encrypted/corrupt beyond what we
-            // can read. Never cleanup assets or overwrite anything in that state.
             if (_storage.LastLoadFailed)
                 _storage.BlockWrites = true;
             else
                 _storage.CleanupOrphans(savedEntries);
 
-            // ── Initialize thumbnail cache ──
             _thumbCache = new ThumbnailCache();
-
-            // ── Initialize clipboard monitor ──
             _clipboardMonitor = new ClipboardMonitor();
 
-            // Apply settings to monitor
             _clipboardMonitor.ExcludedApps = _settings.ExcludedApps;
             ClipboardEntry.ShowFileDetails = _settings.ShowFileDetails;
             _clipboardMonitor.CaptureMode = _settings.CaptureMode;
@@ -103,7 +95,6 @@ namespace ClipLite
             _clipboardMonitor.SetKnownHashes(knownHashes);
             _clipboardMonitor.ClipboardDataAvailable += OnClipboardData;
 
-            // ── Hotkey ──
             _hotkeyManager = new HotkeyManager();
             _clipboardMonitor.WindowMessageReceived += OnWindowMessage;
             _hotkeyManager.HotkeyPressed += OnHotkeyPressed;
@@ -112,17 +103,41 @@ namespace ClipLite
                 _settings.HotkeyModifiers, _settings.HotkeyKey);
             _hotkeyRegistered = hotkeyOk;
 
-            // ── History form ──
+            _previewForm = new PreviewForm();
+            _previewForm.TextSaved += OnPreviewTextSaved;
+            _previewForm.ReuseRequested += OnEntryReused;
+
             _historyForm = new HistoryForm(_storage, _thumbCache);
             _historyForm.MaxEntries = _settings.MaxEntries;
+            _historyForm.MaxTotalSize = _settings.MaxTotalSize;
+            _historyForm.ClickBehavior = _settings.ClickBehavior;
+            _historyForm.WindowSizeMode = _settings.WindowSizeMode;
+            _historyForm.CustomLogicalWidth = _settings.CustomWidth;
+            _historyForm.CustomLogicalHeight = _settings.CustomHeight;
             _historyForm.SetEntries(savedEntries);
-            _historyForm.EntryCopied += OnEntryCopied;
+            _historyForm.IsChildWindowActive = delegate
+            {
+                return _previewForm != null && !_previewForm.IsDisposed
+                    && _previewForm.Visible && _previewForm.ContainsFocus;
+            };
+            _historyForm.EntryReused += OnEntryReused;
+            _historyForm.EntryPreviewRequested += OnEntryPreviewRequested;
             _historyForm.EntryRemoved += OnEntryRemoved;
             _historyForm.EntryEvicted += OnEntryEvicted;
             _historyForm.HistoryChanged += SaveHistory;
             _historyForm.SettingsRequested += ShowSettings;
+            _historyForm.PauseToggleRequested += TogglePause;
+            _historyForm.WindowSizeChanged += delegate(string mode, int cw, int ch)
+            {
+                if (_settings != null)
+                {
+                    _settings.WindowSizeMode = mode;
+                    _settings.CustomWidth = cw;
+                    _settings.CustomHeight = ch;
+                    _settings.Save();
+                }
+            };
 
-            // ── Tray icon ──
             _trayIcon = new NotifyIcon
             {
                 Icon = _appIcon,
@@ -161,11 +176,31 @@ namespace ClipLite
                     "ClipLite", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
 
-            // ── Capture current clipboard at startup ──
             TryCaptureCurrentClipboard();
-
-            // Confirm in the same lightweight style as the copy toast.
             ShowStartupToast();
+        }
+
+        private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+        {
+            if (_settings != null && ClipLiteSettings.NormalizeThemeMode(_settings.ThemeMode) == "system")
+            {
+                if (_historyForm != null && !_historyForm.IsDisposed && _historyForm.IsHandleCreated)
+                {
+                    _historyForm.BeginInvoke(new Action(delegate
+                    {
+                        UiTheme.ApplyTheme("system");
+                        ApplyThemeToForms();
+                    }));
+                }
+            }
+        }
+
+        private void ApplyThemeToForms()
+        {
+            if (_historyForm != null && !_historyForm.IsDisposed)
+                _historyForm.ApplyTheme();
+            if (_previewForm != null && !_previewForm.IsDisposed)
+                _previewForm.ApplyTheme();
         }
 
         private void ShowStartupToast()
@@ -177,7 +212,7 @@ namespace ClipLite
             if (_toast == null || _toast.IsDisposed)
                 _toast = new ToastForm();
             _toast.PositionMode = _settings.ToastPosition == "bottom" ? "bottom" : "cursor";
-            _toast.ShowToast(detail, "ClipLite 已启动");
+            _toast.ShowToast(detail, "ClipLite 已启动", true);
         }
 
         private void OnWindowMessage(Message m)
@@ -194,7 +229,7 @@ namespace ClipLite
                     g.Clear(Color.Transparent);
                     g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
 
-                    using (var pen = new Pen(Color.FromArgb(0, 120, 215), 1.5f))
+                    using (var pen = new Pen(Color.FromArgb(15, 108, 189), 1.5f))
                     {
                         g.DrawRectangle(pen, 2, 2, 12, 12);
                         g.DrawLine(pen, 5, 5, 11, 5);
@@ -202,14 +237,22 @@ namespace ClipLite
                         g.DrawLine(pen, 5, 11, 9, 11);
                     }
 
-                    using (var brush = new SolidBrush(Color.FromArgb(0, 120, 215)))
+                    using (var brush = new SolidBrush(Color.FromArgb(15, 108, 189)))
                     {
                         g.FillRectangle(brush, 5, 1, 6, 2);
                     }
                 }
 
-                var hIcon = bmp.GetHicon();
-                _appIcon = Icon.FromHandle(hIcon);
+                IntPtr hIcon = bmp.GetHicon();
+                try
+                {
+                    using (var temp = Icon.FromHandle(hIcon))
+                        _appIcon = (Icon)temp.Clone();
+                }
+                finally
+                {
+                    DestroyIcon(hIcon);
+                }
             }
         }
 
@@ -217,32 +260,43 @@ namespace ClipLite
 
         private void OnClipboardData(ClipboardFormatFlags formats, string text, Image image, string[] files, string rtf, string html, byte[] audio)
         {
-            if (_paused) return;
+            if (_paused)
+            {
+                if (image != null) { try { image.Dispose(); } catch { } }
+                return;
+            }
 
-            // Determine primary type
+            // Priority prevents rich spreadsheet cells (Excel Bitmap+RTF+HTML+Text) from being degraded to plain image.
             string primaryType = "text";
-            if (formats.HasFlag(ClipboardFormatFlags.Image)) primaryType = "image";
-            else if (formats.HasFlag(ClipboardFormatFlags.FileList)) primaryType = "filelist";
-            else if (formats.HasFlag(ClipboardFormatFlags.RichText)) primaryType = "richtext";
-            else if (formats.HasFlag(ClipboardFormatFlags.Html)) primaryType = "html";
+            if (formats.HasFlag(ClipboardFormatFlags.FileList) && files != null && files.Length > 0)
+                primaryType = "filelist";
+            else if (formats.HasFlag(ClipboardFormatFlags.Image) && image != null
+                && !formats.HasFlag(ClipboardFormatFlags.RichText)
+                && !formats.HasFlag(ClipboardFormatFlags.Html)
+                && string.IsNullOrWhiteSpace(text))
+                primaryType = "image";
+            else if (formats.HasFlag(ClipboardFormatFlags.RichText) && !string.IsNullOrEmpty(rtf))
+                primaryType = "richtext";
+            else if (formats.HasFlag(ClipboardFormatFlags.Html) && !string.IsNullOrEmpty(html))
+                primaryType = "html";
+            else if (formats.HasFlag(ClipboardFormatFlags.Image) && image != null)
+                primaryType = "image";
 
             string fallbackText = text ?? "";
 
-            // Hash dedup based on primary content
             string hash = null;
             if (primaryType == "text" || primaryType == "richtext" || primaryType == "html")
             {
-                hash = _clipboardMonitor.ComputeHash(fallbackText);
+                string keySource = !string.IsNullOrEmpty(fallbackText)
+                    ? fallbackText
+                    : (primaryType == "richtext" ? (rtf ?? "") : (html ?? ""));
+                hash = _clipboardMonitor.ComputeHash(keySource);
             }
             else if (primaryType == "image" && image != null)
             {
                 var hashData = ThumbnailCache.GetImageHashData(image);
                 if (hashData != null)
                     hash = _clipboardMonitor.ComputeBlobHash(hashData);
-            }
-            else if (primaryType == "audio" && audio != null)
-            {
-                hash = _clipboardMonitor.ComputeBlobHash(audio);
             }
             else if (primaryType == "filelist" && files != null && files.Length > 0)
             {
@@ -252,20 +306,15 @@ namespace ClipLite
             if (string.IsNullOrEmpty(hash))
                 hash = Guid.NewGuid().ToString("N");
 
-            // Check dedup
             if (_clipboardMonitor.IsKnownHash(hash))
             {
                 _historyForm.MoveToTop(hash);
                 SaveHistory();
-                ShowCopyToast(BuildClipboardPreview(primaryType, fallbackText, files, rtf, image));
-                if (image != null)
-                {
-                    try { image.Dispose(); } catch { }
-                }
+                ShowActionToast("已复制到剪贴板", BuildClipboardPreview(primaryType, fallbackText, files, rtf, image));
+                if (image != null) { try { image.Dispose(); } catch { } }
                 return;
             }
 
-            // Build entry
             var entry = new ClipboardEntry
             {
                 Id = hash,
@@ -274,35 +323,26 @@ namespace ClipLite
                 Timestamp = DateTime.Now
             };
 
-            // Handle each format
             if (primaryType == "image" && image != null)
             {
-                // Save as PNG
-                try
+                SaveImageEntryData(entry, image, hash);
+                if (string.IsNullOrEmpty(entry.ImageFile))
                 {
-                    using (var ms = new MemoryStream())
-                    {
-                        image.Save(ms, ImageFormat.Png);
-                        byte[] pngData = ms.ToArray();
-                        entry.Size = pngData.Length;
-                        entry.ImageFile = _storage.SaveAsset(hash, pngData, ".png");
-                        entry.ImageWidth = image.Width;
-                        entry.ImageHeight = image.Height;
-                    }
+                    try { image.Dispose(); } catch { }
+                    return;
                 }
-                catch { }
             }
             else if (primaryType == "filelist" && files != null && files.Length > 0)
             {
                 entry.SetFilePaths(files);
-                entry.Size = entry.FilePathsRaw.Length;
+                entry.Size = ComputeFilesSize(files);
             }
             else if (primaryType == "richtext" && rtf != null)
             {
                 if (rtf.Length <= SafeStorage.InlineThreshold)
                 {
                     entry.RtfData = rtf;
-                    entry.Size = rtf.Length * 2; // UTF-16 estimate
+                    entry.Size = Encoding.UTF8.GetByteCount(rtf);
                 }
                 else
                 {
@@ -311,15 +351,16 @@ namespace ClipLite
                     entry.RtfFile = _storage.SaveAsset(rtfHash, rtfBytes, ".rtf");
                     entry.Size = rtfBytes.Length;
                 }
-                // Extract plain text for preview
                 entry.RtfPreview = ExtractRtfText(rtf);
+                if (string.IsNullOrEmpty(entry.Text))
+                    entry.Text = entry.RtfPreview;
             }
             else if (primaryType == "html" && html != null)
             {
                 if (html.Length <= SafeStorage.InlineThreshold)
                 {
                     entry.HtmlData = html;
-                    entry.Size = html.Length * 2;
+                    entry.Size = Encoding.UTF8.GetByteCount(html);
                 }
                 else
                 {
@@ -331,31 +372,93 @@ namespace ClipLite
             }
             else
             {
-                // Plain text
                 entry.Size = Encoding.UTF8.GetByteCount(fallbackText);
             }
 
-            // Add to history
-
-            // Store source file paths when available (for all types)
             if (files != null && files.Length > 0 && string.IsNullOrEmpty(entry.FilePathsRaw))
             {
                 entry.SetFilePaths(files);
                 if (entry.Size == 0)
-                    entry.Size = entry.FilePathsRaw.Length;
+                    entry.Size = ComputeFilesSize(files);
             }
+
             _historyForm.AddEntry(entry);
             _clipboardMonitor.AddHash(hash);
 
-            // The image is only needed while building the entry; release it on every path,
-            // not just when it was the primary format.
             if (image != null)
             {
                 try { image.Dispose(); } catch { }
             }
 
             SaveHistory();
-            ShowCopyToast(entry.PreviewText);
+            ShowActionToast("已复制到剪贴板", entry.CleanTitle);
+        }
+
+        private void SaveImageEntryData(ClipboardEntry entry, Image image, string hash)
+        {
+            try
+            {
+                entry.ImageWidth = image.Width;
+                entry.ImageHeight = image.Height;
+
+                using (var ms = new MemoryStream())
+                {
+                    image.Save(ms, ImageFormat.Png);
+                    byte[] pngData = ms.ToArray();
+                    if (pngData.Length <= SafeStorage.MaxFileSize)
+                    {
+                        entry.Size = pngData.Length;
+                        entry.ImageFile = _storage.SaveAsset(hash, pngData, ".png");
+                        return;
+                    }
+                }
+
+                // Fallback to high-quality JPEG if PNG exceeds 5 MB limit
+                ImageCodecInfo jpgCodec = GetJpegEncoder();
+                if (jpgCodec != null)
+                {
+                    using (var encParams = new EncoderParameters(1))
+                    using (var msJpg = new MemoryStream())
+                    {
+                        encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 90L);
+                        image.Save(msJpg, jpgCodec, encParams);
+                        byte[] jpgData = msJpg.ToArray();
+                        if (jpgData.Length <= SafeStorage.MaxFileSize)
+                        {
+                            entry.Size = jpgData.Length;
+                            entry.ImageFile = _storage.SaveAsset(hash, jpgData, ".jpg");
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static ImageCodecInfo GetJpegEncoder()
+        {
+            ImageCodecInfo[] codecs = ImageCodecInfo.GetImageEncoders();
+            for (int i = 0; i < codecs.Length; i++)
+            {
+                if (codecs[i].FormatID == ImageFormat.Jpeg.Guid)
+                    return codecs[i];
+            }
+            return null;
+        }
+
+        private static long ComputeFilesSize(string[] files)
+        {
+            long sum = 0;
+            int limit = Math.Min(files.Length, 20);
+            for (int i = 0; i < limit; i++)
+            {
+                try
+                {
+                    if (File.Exists(files[i]))
+                        sum += new FileInfo(files[i]).Length;
+                }
+                catch { }
+            }
+            return sum;
         }
 
         private string ExtractRtfText(string rtf)
@@ -367,50 +470,129 @@ namespace ClipLite
                 {
                     rtb.Rtf = rtf;
                     string text = rtb.Text;
-                    if (text.Length > 200) text = text.Substring(0, 200);
+                    if (text.Length > 300) text = text.Substring(0, 300);
                     return text;
                 }
             }
             catch { return ""; }
         }
 
-        // ── Clipboard operations ──
+        // ── Reuse & Preview handlers ──
 
-        private void OnEntryCopied(ClipboardEntry entry)
+        private void OnEntryReused(ClipboardEntry entry, bool forcePlainText)
         {
+            if (entry == null) return;
             bool copied = false;
-            switch (entry.Type)
+
+            if (forcePlainText)
             {
-                case "text":
-                case "richtext":
-                case "html":
-                    copied = _clipboardMonitor.CopyText(entry.Text ?? "");
-                    break;
+                if (entry.Type == "image")
+                    copied = CopyImageEntry(entry);
+                else if (entry.Type == "filelist")
+                    copied = _clipboardMonitor.CopyText(string.Join("\r\n", entry.GetFilePaths()));
+                else
+                {
+                    string plain = !string.IsNullOrEmpty(entry.Text) ? entry.Text : (entry.RtfPreview ?? "");
+                    copied = _clipboardMonitor.CopyText(plain);
+                }
+            }
+            else
+            {
+                switch (entry.Type)
+                {
+                    case "richtext":
+                        string rtf = _storage.LoadRtfData(entry);
+                        string rtfPlain = !string.IsNullOrEmpty(entry.Text) ? entry.Text : (entry.RtfPreview ?? "");
+                        copied = !string.IsNullOrEmpty(rtf)
+                            ? _clipboardMonitor.CopyRichText(rtf, rtfPlain)
+                            : _clipboardMonitor.CopyText(rtfPlain);
+                        break;
 
-                case "image":
-                    if (!string.IsNullOrEmpty(entry.ImageFile))
-                    {
-                        byte[] imgData = _storage.LoadAsset(entry.ImageFile);
-                        if (imgData != null)
-                        {
-                            using (var ms = new MemoryStream(imgData))
-                            using (var img = Image.FromStream(ms))
-                            {
-                                copied = _clipboardMonitor.CopyImage(img);
-                            }
-                        }
-                    }
-                    break;
+                    case "html":
+                        string html = _storage.LoadHtmlData(entry);
+                        copied = !string.IsNullOrEmpty(html)
+                            ? _clipboardMonitor.CopyHtml(html, entry.Text ?? "")
+                            : _clipboardMonitor.CopyText(entry.Text ?? "");
+                        break;
 
-                case "filelist":
-                    var paths = entry.GetFilePaths();
-                    if (paths.Length > 0)
-                        copied = _clipboardMonitor.CopyFilePaths(paths);
-                    break;
+                    case "image":
+                        copied = CopyImageEntry(entry);
+                        break;
+
+                    case "filelist":
+                        var paths = entry.GetFilePaths();
+                        if (paths.Length > 0)
+                            copied = _clipboardMonitor.CopyFilePaths(paths);
+                        break;
+
+                    default:
+                        copied = _clipboardMonitor.CopyText(entry.Text ?? "");
+                        break;
+                }
             }
 
-            if (copied)
-                ShowCopyToast(entry.PreviewText);
+            if (!copied) return;
+
+            bool shouldPaste = ClipLiteSettings.NormalizeClickBehavior(_settings.ClickBehavior) == "paste";
+            if (shouldPaste)
+            {
+                if (_previewForm != null && !_previewForm.IsDisposed && _previewForm.Visible)
+                    _previewForm.Hide();
+                if (_historyForm != null && !_historyForm.IsDisposed && _historyForm.Visible)
+                    _historyForm.Hide();
+
+                PasteHelper.PasteToWindow(_previousForegroundWindow);
+                ShowActionToast(forcePlainText ? "已粘贴纯文本" : "已粘贴到目标窗口", entry.CleanTitle);
+            }
+            else
+            {
+                ShowActionToast(forcePlainText ? "已复制纯文本" : "已复制到剪贴板", entry.CleanTitle);
+            }
+        }
+
+        private bool CopyImageEntry(ClipboardEntry entry)
+        {
+            if (string.IsNullOrEmpty(entry.ImageFile)) return false;
+            byte[] imgData = _storage.LoadAsset(entry.ImageFile);
+            if (imgData == null) return false;
+            try
+            {
+                using (var ms = new MemoryStream(imgData))
+                using (var img = Image.FromStream(ms))
+                {
+                    return _clipboardMonitor.CopyImage(img);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void OnEntryPreviewRequested(ClipboardEntry entry)
+        {
+            if (entry == null || _previewForm == null || _previewForm.IsDisposed) return;
+            _historyForm.SuppressDeactivateFor(400);
+            _previewForm.ShowForEntry(entry, _historyForm.Bounds, _storage);
+        }
+
+        private void OnPreviewTextSaved(ClipboardEntry entry, string newText)
+        {
+            if (entry == null) return;
+            string oldId = entry.Id;
+            entry.Text = newText ?? "";
+            entry.Size = Encoding.UTF8.GetByteCount(entry.Text);
+            entry.Timestamp = DateTime.Now;
+
+            string newHash = _clipboardMonitor.ComputeHash(entry.Text);
+            _clipboardMonitor.RemoveHash(oldId);
+            if (!_clipboardMonitor.IsKnownHash(newHash))
+                entry.Id = newHash;
+            _clipboardMonitor.AddHash(entry.Id);
+
+            _historyForm.RefreshList();
+            SaveHistory();
+            ShowActionToast("已保存修改", entry.CleanTitle);
         }
 
         private string BuildClipboardPreview(string primaryType, string text, string[] files,
@@ -421,11 +603,11 @@ namespace ClipLite
             if (string.IsNullOrWhiteSpace(preview))
             {
                 if (primaryType == "image" && image != null)
-                    preview = "[图片] (" + image.Width + "x" + image.Height + ")";
+                    preview = image.Width + " × " + image.Height + " · 图片截图";
                 else if (primaryType == "filelist" && files != null && files.Length > 0)
                 {
                     preview = files.Length > 1
-                        ? files.Length + " 个文件 · " + Path.GetFileName(files[0])
+                        ? Path.GetFileName(files[0]) + " 等 " + files.Length + " 个文件"
                         : Path.GetFileName(files[0]);
                 }
                 else if (primaryType == "richtext")
@@ -438,7 +620,7 @@ namespace ClipLite
             return preview;
         }
 
-        private void ShowCopyToast(string preview)
+        private void ShowActionToast(string title, string preview)
         {
             if (_settings == null || !_settings.ShowCopyToast) return;
 
@@ -449,7 +631,7 @@ namespace ClipLite
             if (_historyForm != null && _historyForm.Visible)
                 _historyForm.SuppressDeactivateFor(600);
             _toast.PositionMode = _settings.ToastPosition == "bottom" ? "bottom" : "cursor";
-            _toast.ShowToast(text);
+            _toast.ShowToast(text, title, false);
         }
 
         private void OnEntryRemoved(ClipboardEntry entry)
@@ -467,7 +649,6 @@ namespace ClipLite
 
         private void OnEntryEvicted(ClipboardEntry entry)
         {
-            // Trimming happens inside AddEntry; the caller saves immediately after.
             if (entry == null) return;
             _clipboardMonitor.RemoveHash(entry.Id);
             if (!string.IsNullOrEmpty(entry.ImageFile))
@@ -477,8 +658,6 @@ namespace ClipLite
             _storage.DeleteAsset(entry.HtmlFile);
             _storage.DeleteAsset(entry.AudioFile);
         }
-
-        // ── Startup clipboard capture ──
 
         private void TryCaptureCurrentClipboard()
         {
@@ -493,7 +672,7 @@ namespace ClipLite
                         if (!_clipboardMonitor.IsKnownHash(hash))
                         {
                             var entry = new ClipboardEntry { Id = hash, Text = text, Timestamp = DateTime.Now };
-                                                        entry.Size = Encoding.UTF8.GetByteCount(text);
+                            entry.Size = Encoding.UTF8.GetByteCount(text);
                             _historyForm.AddEntry(entry);
                             _clipboardMonitor.AddHash(hash);
                             SaveHistory();
@@ -512,22 +691,33 @@ namespace ClipLite
         {
             if (_historyForm.Visible)
             {
+                if (_previewForm != null && !_previewForm.IsDisposed && _previewForm.Visible)
+                    _previewForm.Hide();
                 _historyForm.Hide();
                 return;
             }
 
+            IntPtr fg = PasteHelper.GetCurrentForegroundWindow();
+            if (fg != IntPtr.Zero && fg != _historyForm.Handle
+                && (_previewForm == null || fg != _previewForm.Handle))
+            {
+                _previousForegroundWindow = fg;
+            }
+
             var cursor = Cursor.Position;
             var screen = Screen.FromPoint(cursor).WorkingArea;
+            float monitorScale = UiTheme.GetMonitorDpiScale(cursor);
+            _historyForm.ApplySizeForScreen(screen, monitorScale);
 
             int x = cursor.X - 20;
             int y = cursor.Y - 20;
 
-            if (x + _historyForm.Width > screen.Right)
-                x = screen.Right - _historyForm.Width - 10;
-            if (x < screen.Left) x = screen.Left + 10;
-            if (y + _historyForm.Height > screen.Bottom)
-                y = screen.Bottom - _historyForm.Height - 10;
-            if (y < screen.Top) y = screen.Top + 10;
+            if (x + _historyForm.Width > screen.Right - 8)
+                x = screen.Right - _historyForm.Width - 8;
+            if (x < screen.Left + 8) x = screen.Left + 8;
+            if (y + _historyForm.Height > screen.Bottom - 8)
+                y = screen.Bottom - _historyForm.Height - 8;
+            if (y < screen.Top + 8) y = screen.Top + 8;
 
             _historyForm.Location = new Point(x, y);
             _historyForm.Show();
@@ -538,6 +728,7 @@ namespace ClipLite
         private void TogglePause()
         {
             _paused = !_paused;
+            _historyForm.SetPaused(_paused);
             if (_paused)
             {
                 _trayIcon.Text = "ClipLite (Paused)";
@@ -561,6 +752,8 @@ namespace ClipLite
 
         private void ClearHistoryCore()
         {
+            if (_previewForm != null && !_previewForm.IsDisposed && _previewForm.Visible)
+                _previewForm.Hide();
             _storage.ClearAll();
             _historyForm.ClearEntries();
             _clipboardMonitor.SetKnownHashes(new HashSet<string>());
@@ -572,19 +765,28 @@ namespace ClipLite
             _storage.Save(_historyForm.GetAllEntries());
         }
 
-
         private void ShowSettings()
         {
-            // Suspend the global hotkey while the capture box is open, otherwise pressing
-            // the current combination would open the history panel instead of being captured.
             _hotkeyManager.Unregister(_clipboardMonitor.WindowHandle);
 
-            // A clone keeps Cancel side-effect free and lets OnSettingsChanged compare
-            // the previous encryption values instead of seeing mutated settings.
             using (var form = new SettingsForm(_settings.Clone(), OnSettingsChanged,
                 _storage, _historyForm.GetAllEntries().Count))
             {
                 form.ToastPositionChanged += OnToastPositionChanged;
+                form.ThemePreviewChanged += delegate(string mode)
+                {
+                    UiTheme.ApplyTheme(mode);
+                    ApplyThemeToForms();
+                };
+                form.TestToastRequested += delegate(string pos)
+                {
+                    if (_toast == null || _toast.IsDisposed)
+                        _toast = new ToastForm();
+                    _toast.PositionMode = pos == "bottom" ? "bottom" : "cursor";
+                    string title = ClipLiteSettings.NormalizeClickBehavior(_settings.ClickBehavior) == "paste"
+                        ? "已粘贴到目标窗口" : "已复制到剪贴板";
+                    _toast.ShowToast("位置：" + (pos == "bottom" ? "屏幕底部居中" : "跟随光标"), title, false);
+                };
                 form.ShowDialog();
                 if ((form.Tag as string) == "clear")
                     ClearHistoryCore();
@@ -592,6 +794,7 @@ namespace ClipLite
 
             bool hotkeyOk = _hotkeyManager.Configure(_clipboardMonitor.WindowHandle,
                 _settings.HotkeyModifiers, _settings.HotkeyKey);
+            _hotkeyRegistered = hotkeyOk;
             if (!hotkeyOk && _trayIcon != null)
             {
                 _trayIcon.ShowBalloonTip(3000, "ClipLite",
@@ -603,8 +806,6 @@ namespace ClipLite
 
         private void OnToastPositionChanged(string position)
         {
-            // The settings form saved this preference immediately; mirror it in the
-            // runtime instance so the next copy honours it without reopening the app.
             if (_settings != null)
                 _settings.ToastPosition = position;
         }
@@ -615,19 +816,33 @@ namespace ClipLite
                                      || newSettings.EncryptionKey != _settings.EncryptionKey;
             _settings = newSettings;
 
+            UiTheme.ApplyTheme(_settings.ThemeMode);
             _clipboardMonitor.ExcludedApps = _settings.ExcludedApps;
             ClipboardEntry.ShowFileDetails = _settings.ShowFileDetails;
             _clipboardMonitor.CaptureMode = _settings.CaptureMode;
+
             _historyForm.MaxEntries = _settings.MaxEntries;
+            _historyForm.MaxTotalSize = _settings.MaxTotalSize;
+            _historyForm.ClickBehavior = _settings.ClickBehavior;
+            _historyForm.WindowSizeMode = _settings.WindowSizeMode;
+            _historyForm.CustomLogicalWidth = _settings.CustomWidth;
+            _historyForm.CustomLogicalHeight = _settings.CustomHeight;
+            if (_historyForm.Visible)
+            {
+                Point pt = _historyForm.Location;
+                _historyForm.ApplySizeForScreen(Screen.FromPoint(pt).WorkingArea, UiTheme.GetMonitorDpiScale(pt));
+            }
+            _historyForm.TrimEntries();
+            _historyForm.RefreshList();
+            ApplyThemeToForms();
+
             SetAutoStart(_settings.AutoStart);
 
-            // Re-encrypt (or decrypt) the existing history with the new key. Without this,
-            // turning encryption off would leave an encrypted file the next start can't read.
             if (encryptionChanged && !_storage.BlockWrites)
             {
                 _storage.EncryptionKey = _settings.EnableEncryption ? _settings.EncryptionKey : "";
-                _storage.Save(_historyForm.GetAllEntries());
             }
+            SaveHistory();
         }
 
         private void SetAutoStart(bool enabled)
@@ -635,13 +850,11 @@ namespace ClipLite
             try
             {
                 string keyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(keyPath, true))
+                using (var key = Registry.CurrentUser.OpenSubKey(keyPath, true))
                 {
                     if (key == null) return;
                     if (enabled)
                     {
-                        // Quote the path: an unquoted value in a directory that contains a
-                        // space ("C:\Program Files\...") makes Windows launch the wrong target.
                         key.SetValue("ClipLite", "\"" + Application.ExecutablePath + "\"");
                         ClearStartupApproval();
                     }
@@ -654,18 +867,11 @@ namespace ClipLite
             catch { }
         }
 
-        /// <summary>
-        /// A Run value on its own is not enough. Task Manager's "Disabled" switch is
-        /// stored as a separate binary flag under StartupApproved, and Windows silently
-        /// skips the entry while that flag is set — the value exists, yet nothing runs
-        /// at logon. Clear the flag whenever autostart is (re-)enabled so what we just
-        /// wrote actually launches.
-        /// </summary>
         private static void ClearStartupApproval()
         {
             try
             {
-                using (var approved = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                using (var approved = Registry.CurrentUser.OpenSubKey(
                     @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", true))
                 {
                     byte[] state = approved == null ? null : approved.GetValue("ClipLite") as byte[];
@@ -678,11 +884,14 @@ namespace ClipLite
 
         private void ExitApp()
         {
+            SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _hotkeyManager.Unregister(_clipboardMonitor.WindowHandle);
             _clipboardMonitor.Dispose();
             _thumbCache.Dispose();
+            if (_previewForm != null && !_previewForm.IsDisposed)
+                _previewForm.Dispose();
             _historyForm.Dispose();
             if (_toast != null && !_toast.IsDisposed)
                 _toast.Dispose();
@@ -699,8 +908,3 @@ namespace ClipLite
         }
     }
 }
-
-
-
-
-

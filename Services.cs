@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -7,13 +8,12 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Forms;
-using System.Diagnostics;
 
 namespace ClipLite
 {
     /// <summary>
     /// Message-driven clipboard monitor using AddClipboardFormatListener (zero CPU polling).
-    /// Supports multi-format detection: text, image, HTML, file list, RTF.
+    /// Supports multi-format detection: text, image (PNG/DIB/Bitmap), HTML, file list, RTF.
     /// Includes 200ms debounce and self-write guard.
     /// </summary>
     public class ClipboardMonitor : NativeWindow, IDisposable
@@ -34,21 +34,16 @@ namespace ClipLite
 
         public delegate void ClipboardDataHandler(ClipboardFormatFlags formats, string text, Image image, string[] files, string rtf, string html, byte[] audio);
 
-        /// <summary>
-        /// Fired after debounce, with all extracted clipboard data.
-        /// All format-specific parameters may be null if not available.
-        /// </summary>
         public event ClipboardDataHandler ClipboardDataAvailable;
+        public event Action<Message> WindowMessageReceived;
 
         private HashSet<string> _knownHashes = new HashSet<string>();
         private bool _initialized;
         private bool _skipNext;
 
-        // Self-write guard
         private DateTime _lastSelfWriteTime = DateTime.MinValue;
         private readonly object _writeLock = new object();
 
-        // Debounce
         private Timer _debounceTimer;
         private DateTime _lastChangeTime = DateTime.MinValue;
 
@@ -70,6 +65,7 @@ namespace ClipLite
 
         public List<string> ExcludedApps { get; set; }
         public string CaptureMode { get; set; }
+
         public void SkipNextUpdate()
         {
             _skipNext = true;
@@ -77,12 +73,12 @@ namespace ClipLite
 
         public void SetKnownHashes(HashSet<string> hashes)
         {
-            _knownHashes = hashes;
+            _knownHashes = hashes ?? new HashSet<string>();
         }
 
         public bool IsKnownHash(string hash)
         {
-            return _knownHashes.Contains(hash);
+            return !string.IsNullOrEmpty(hash) && _knownHashes.Contains(hash);
         }
 
         public void AddHash(string hash)
@@ -99,7 +95,7 @@ namespace ClipLite
 
         public string ComputeHash(string text)
         {
-            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            byte[] bytes = Encoding.UTF8.GetBytes(text ?? "");
             using (var sha = SHA256.Create())
             {
                 byte[] hash = sha.ComputeHash(bytes);
@@ -118,40 +114,84 @@ namespace ClipLite
 
         // ── Self-write helpers ──
 
-        public bool CopyText(string text)
+        private bool TryWithClipboardRetry(Action writeAction)
         {
             lock (_writeLock)
             {
                 _lastSelfWriteTime = DateTime.Now;
-                try { Clipboard.SetText(text); return true; }
-                catch { return false; }
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    try
+                    {
+                        writeAction();
+                        _lastSelfWriteTime = DateTime.Now;
+                        return true;
+                    }
+                    catch
+                    {
+                        if (attempt < 2)
+                            System.Threading.Thread.Sleep(15);
+                    }
+                }
+                return false;
             }
+        }
+
+        public bool CopyText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            return TryWithClipboardRetry(delegate
+            {
+                Clipboard.SetText(text);
+            });
+        }
+
+        public bool CopyRichText(string rtf, string plainText)
+        {
+            if (string.IsNullOrEmpty(rtf) && string.IsNullOrEmpty(plainText)) return false;
+            return TryWithClipboardRetry(delegate
+            {
+                var data = new DataObject();
+                if (!string.IsNullOrEmpty(rtf))
+                    data.SetData(DataFormats.Rtf, rtf);
+                if (!string.IsNullOrEmpty(plainText))
+                    data.SetData(DataFormats.UnicodeText, plainText);
+                Clipboard.SetDataObject(data, true);
+            });
+        }
+
+        public bool CopyHtml(string html, string plainText)
+        {
+            if (string.IsNullOrEmpty(html) && string.IsNullOrEmpty(plainText)) return false;
+            return TryWithClipboardRetry(delegate
+            {
+                var data = new DataObject();
+                if (!string.IsNullOrEmpty(html))
+                    data.SetData(DataFormats.Html, html);
+                if (!string.IsNullOrEmpty(plainText))
+                    data.SetData(DataFormats.UnicodeText, plainText);
+                Clipboard.SetDataObject(data, true);
+            });
         }
 
         public bool CopyImage(Image image)
         {
-            lock (_writeLock)
+            if (image == null) return false;
+            return TryWithClipboardRetry(delegate
             {
-                _lastSelfWriteTime = DateTime.Now;
-                try { Clipboard.SetImage(image); return true; }
-                catch { return false; }
-            }
+                Clipboard.SetImage(image);
+            });
         }
 
         public bool CopyFilePaths(string[] paths)
         {
-            lock (_writeLock)
+            if (paths == null || paths.Length == 0) return false;
+            return TryWithClipboardRetry(delegate
             {
-                _lastSelfWriteTime = DateTime.Now;
-                try
-                {
-                    var col = new System.Collections.Specialized.StringCollection();
-                    col.AddRange(paths);
-                    Clipboard.SetFileDropList(col);
-                    return true;
-                }
-                catch { return false; }
-            }
+                var col = new System.Collections.Specialized.StringCollection();
+                col.AddRange(paths);
+                Clipboard.SetFileDropList(col);
+            });
         }
 
         protected override void WndProc(ref Message m)
@@ -163,15 +203,10 @@ namespace ClipLite
             else
             {
                 if (WindowMessageReceived != null)
-                {
                     WindowMessageReceived(m);
-                }
             }
             base.WndProc(ref m);
         }
-
-        public event Action<Message> WindowMessageReceived;
-
 
         private bool IsExcludedApp()
         {
@@ -184,7 +219,7 @@ namespace ClipLite
                 GetWindowThreadProcessId(hWnd, out pid);
                 using (var proc = Process.GetProcessById((int)pid))
                 {
-                    string name = proc.ProcessName.ToLower() + ".exe";
+                    string name = proc.ProcessName.ToLowerInvariant() + ".exe";
                     for (int i = 0; i < ExcludedApps.Count; i++)
                     {
                         if (string.Equals(ExcludedApps[i], name, StringComparison.OrdinalIgnoreCase))
@@ -195,6 +230,7 @@ namespace ClipLite
             }
             catch { return false; }
         }
+
         private void OnClipboardUpdate()
         {
             if (_skipNext)
@@ -203,14 +239,12 @@ namespace ClipLite
                 return;
             }
 
-            // Self-write guard: skip if we just set the clipboard
             lock (_writeLock)
             {
-                if ((DateTime.Now - _lastSelfWriteTime).TotalMilliseconds < 300)
+                if ((DateTime.Now - _lastSelfWriteTime).TotalMilliseconds < 350)
                     return;
             }
 
-            // Restart debounce timer
             _lastChangeTime = DateTime.Now;
             _debounceTimer.Stop();
             _debounceTimer.Start();
@@ -220,7 +254,6 @@ namespace ClipLite
         {
             _debounceTimer.Stop();
 
-            // Verify enough time has passed
             if ((DateTime.Now - _lastChangeTime).TotalMilliseconds < 180)
             {
                 _debounceTimer.Start();
@@ -230,10 +263,28 @@ namespace ClipLite
             ProcessClipboard();
         }
 
+        private static Bitmap CloneToIndependentBitmap(Image src)
+        {
+            if (src == null || src.Width <= 0 || src.Height <= 0) return null;
+            try
+            {
+                var copy = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(copy))
+                {
+                    g.DrawImage(src, 0, 0, src.Width, src.Height);
+                }
+                return copy;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private void ProcessClipboard()
         {
-            // Exclusion check
             if (IsExcludedApp()) return;
+
             string text = null;
             Image image = null;
             string[] files = null;
@@ -241,7 +292,6 @@ namespace ClipLite
             string html = null;
             ClipboardFormatFlags formats = ClipboardFormatFlags.None;
 
-            // Retry loop for clipboard access
             for (int retry = 0; retry < 3; retry++)
             {
                 try
@@ -249,68 +299,77 @@ namespace ClipLite
                     IDataObject data = Clipboard.GetDataObject();
                     if (data == null) return;
 
-                    // Detect formats
-                    try { if (Clipboard.ContainsText()) { formats |= ClipboardFormatFlags.Text; text = Clipboard.GetText(); } } catch { }
-
-                // ── Non-text format detection ──
-                if (CaptureMode != "text_only")
-                {
-                    if (data.GetDataPresent(DataFormats.Rtf))
-                    {
-                        formats |= ClipboardFormatFlags.RichText;
-                        rtf = (string)data.GetData(DataFormats.Rtf);
-                        // Validate RTF
-                        if (rtf != null && !rtf.StartsWith("{\\\rtf"))
-                            rtf = null;
-                    }
-
-                    if (data.GetDataPresent(DataFormats.Html))
-                    {
-                        formats |= ClipboardFormatFlags.Html;
-                        html = (string)data.GetData(DataFormats.Html);
-                    }
-
-                    if (data.GetDataPresent(DataFormats.Bitmap) || data.GetDataPresent(DataFormats.Dib))
-                    {
-                        formats |= ClipboardFormatFlags.Image;
-                        try
-                        {
-                            // Prefer DIB for alpha preservation
-                            if (data.GetDataPresent(DataFormats.Dib))
-                            {
-                                var dibStream = (MemoryStream)data.GetData(DataFormats.Dib);
-                                if (dibStream != null)
-                                    image = DibToBitmap(dibStream.ToArray());
-                            }
-                            if (image == null && data.GetDataPresent(DataFormats.Bitmap))
-                            {
-                                image = (Image)data.GetData(DataFormats.Bitmap);
-                            }
-                        }
-                        catch
-                        {
-                            image = null;
-                        }
-                    }
-
                     try
                     {
-                        var cff = Clipboard.GetFileDropList();
-                        if (cff != null && cff.Count > 0)
+                        if (Clipboard.ContainsText())
                         {
-                            formats |= ClipboardFormatFlags.FileList;
-                            files = new string[cff.Count];
-                            cff.CopyTo(files, 0);
+                            string t = Clipboard.GetText();
+                            if (!string.IsNullOrEmpty(t))
+                            {
+                                formats |= ClipboardFormatFlags.Text;
+                                text = t;
+                            }
                         }
                     }
                     catch { }
-                }
-                break; // Success
+
+                    if (CaptureMode != "text_only")
+                    {
+                        try
+                        {
+                            if (data.GetDataPresent(DataFormats.Rtf))
+                            {
+                                string r = data.GetData(DataFormats.Rtf) as string;
+                                if (!string.IsNullOrEmpty(r) && r.StartsWith("{\\rtf", StringComparison.Ordinal))
+                                {
+                                    formats |= ClipboardFormatFlags.RichText;
+                                    rtf = r;
+                                }
+                            }
+                        }
+                        catch { }
+
+                        try
+                        {
+                            if (data.GetDataPresent(DataFormats.Html))
+                            {
+                                string h = data.GetData(DataFormats.Html) as string;
+                                if (!string.IsNullOrEmpty(h))
+                                {
+                                    formats |= ClipboardFormatFlags.Html;
+                                    html = h;
+                                }
+                            }
+                        }
+                        catch { }
+
+                        if (data.GetDataPresent("PNG") || data.GetDataPresent(DataFormats.Dib) || data.GetDataPresent(DataFormats.Bitmap))
+                        {
+                            image = ExtractClipboardImage(data);
+                            if (image != null)
+                                formats |= ClipboardFormatFlags.Image;
+                            else
+                                formats &= ~ClipboardFormatFlags.Image;
+                        }
+
+                        try
+                        {
+                            var cff = Clipboard.GetFileDropList();
+                            if (cff != null && cff.Count > 0)
+                            {
+                                formats |= ClipboardFormatFlags.FileList;
+                                files = new string[cff.Count];
+                                cff.CopyTo(files, 0);
+                            }
+                        }
+                        catch { }
+                    }
+                    break;
                 }
                 catch (ExternalException)
                 {
-                    if (retry < 2) System.Threading.Thread.Sleep(10);
-                    else return; // Give up silently
+                    if (retry < 2) System.Threading.Thread.Sleep(15);
+                    else return;
                 }
                 catch
                 {
@@ -318,44 +377,106 @@ namespace ClipLite
                 }
             }
 
-            // Nothing to process
             if (formats == ClipboardFormatFlags.None) return;
+            if (formats == ClipboardFormatFlags.Text && string.IsNullOrWhiteSpace(text)) return;
 
-            // Fire event with all data
             if (ClipboardDataAvailable != null)
-            {
                 ClipboardDataAvailable(formats, text, image, files, rtf, html, null);
-            }
+        }
 
-            // Clean up image
-            if (image != null)
+        private static Image ExtractClipboardImage(IDataObject data)
+        {
+            if (data == null) return null;
+
+            // 1. Prefer native PNG stream (preserves alpha directly from Win10/11 snipping tool & browsers)
+            try
             {
-                // Don't dispose — the event handler will take ownership or copy it
+                if (data.GetDataPresent("PNG"))
+                {
+                    var pngStream = data.GetData("PNG") as Stream;
+                    if (pngStream != null)
+                    {
+                        using (pngStream)
+                        using (var img = Image.FromStream(pngStream))
+                        {
+                            var copy = CloneToIndependentBitmap(img);
+                            if (copy != null) return copy;
+                        }
+                    }
+                }
             }
+            catch { }
+
+            // 2. Try DIB (handles BI_BITFIELDS 12-byte mask + alpha)
+            try
+            {
+                if (data.GetDataPresent(DataFormats.Dib))
+                {
+                    var dibStream = data.GetData(DataFormats.Dib) as MemoryStream;
+                    if (dibStream != null)
+                    {
+                        Bitmap bmp = DibToBitmap(dibStream.ToArray());
+                        if (bmp != null) return bmp;
+                    }
+                }
+            }
+            catch { }
+
+            // 3. Try Clipboard.GetImage()
+            try
+            {
+                if (Clipboard.ContainsImage())
+                {
+                    using (var img = Clipboard.GetImage())
+                    {
+                        var copy = CloneToIndependentBitmap(img);
+                        if (copy != null) return copy;
+                    }
+                }
+            }
+            catch { }
+
+            // 4. Fallback DataFormats.Bitmap
+            try
+            {
+                if (data.GetDataPresent(DataFormats.Bitmap))
+                {
+                    var img = data.GetData(DataFormats.Bitmap) as Image;
+                    if (img != null)
+                    {
+                        var copy = CloneToIndependentBitmap(img);
+                        img.Dispose();
+                        if (copy != null) return copy;
+                    }
+                }
+            }
+            catch { }
+
+            return null;
         }
 
         /// <summary>
-        /// Convert DIB raw bytes (BITMAPINFOHEADER + pixels) to a Bitmap,
-        /// preserving alpha channel (32-bit ARGB).
+        /// Converts raw DIB bytes (BITMAPINFOHEADER + optional BI_BITFIELDS masks + palette + pixels)
+        /// into an independent Bitmap decoupled from any MemoryStream.
         /// </summary>
-        private static Bitmap DibToBitmap(byte[] dibData)
+        public static Bitmap DibToBitmap(byte[] dibData)
         {
             if (dibData == null || dibData.Length < 40) return null;
 
             try
             {
-                // Read BITMAPINFOHEADER
                 int biSize = BitConverter.ToInt32(dibData, 0);
                 int width = BitConverter.ToInt32(dibData, 4);
                 int height = BitConverter.ToInt32(dibData, 8);
-                short planes = BitConverter.ToInt16(dibData, 12);
                 short bpp = BitConverter.ToInt16(dibData, 14);
                 int compression = BitConverter.ToInt32(dibData, 16);
 
-                int absHeight = (height < 0) ? -height : height;
-                bool topDown = height < 0;
+                if (biSize < 40 || width <= 0 || height == 0 || bpp <= 0)
+                    return null;
 
-                // Compute palette size
+                // BI_BITFIELDS (compression == 3) with standard 40-byte BITMAPINFOHEADER stores 3 DWORD color masks (12 bytes)
+                int maskSize = (compression == 3 && biSize == 40) ? 12 : 0;
+
                 int paletteSize = 0;
                 if (bpp <= 8)
                 {
@@ -364,34 +485,26 @@ namespace ClipLite
                     paletteSize = (clrUsed > 0) ? clrUsed * 4 : colorCount * 4;
                 }
 
-                // Pixel data starts after header + palette
-                int pixelOffset = biSize + paletteSize;
-                if (pixelOffset >= dibData.Length) return null;
+                int pixelOffset = biSize + maskSize + paletteSize;
+                if (pixelOffset <= 0 || pixelOffset >= dibData.Length) return null;
 
-                // Build BITMAPFILEHEADER + DIB = complete BMP
                 int bmpHeaderSize = 14;
                 int fileSize = bmpHeaderSize + dibData.Length;
 
                 using (var ms = new MemoryStream(fileSize))
                 {
-                    // BITMAPFILEHEADER
-                    ms.WriteByte((byte)'B'); ms.WriteByte((byte)'M');
+                    ms.WriteByte((byte)'B');
+                    ms.WriteByte((byte)'M');
                     ms.Write(BitConverter.GetBytes(fileSize), 0, 4);
-                    ms.Write(BitConverter.GetBytes(0), 0, 4); // reserved
-                    ms.Write(BitConverter.GetBytes(bmpHeaderSize + biSize + paletteSize), 0, 4); // pixel offset
-
-                    // BITMAPINFOHEADER + palette + pixels
+                    ms.Write(BitConverter.GetBytes(0), 0, 4);
+                    ms.Write(BitConverter.GetBytes(bmpHeaderSize + pixelOffset), 0, 4);
                     ms.Write(dibData, 0, dibData.Length);
 
                     ms.Position = 0;
-                    var bmp = new Bitmap(ms);
-
-                    if (topDown)
+                    using (var decoded = new Bitmap(ms))
                     {
-                        bmp.RotateFlip(RotateFlipType.RotateNoneFlipY);
+                        return CloneToIndependentBitmap(decoded);
                     }
-
-                    return bmp;
                 }
             }
             catch
@@ -405,7 +518,8 @@ namespace ClipLite
             try
             {
                 _debounceTimer.Dispose();
-                RemoveClipboardFormatListener(Handle);
+                if (_initialized)
+                    RemoveClipboardFormatListener(Handle);
                 _initialized = false;
                 DestroyHandle();
             }
@@ -443,7 +557,6 @@ namespace ClipLite
             return Configure(hWnd, (int)(MOD_CONTROL | MOD_SHIFT), 0x56);
         }
 
-        /// <summary>Atomically replace the current binding. A zero key disables it.</summary>
         public bool Configure(IntPtr hWnd, int modifiers, int key)
         {
             Unregister(hWnd);
@@ -452,7 +565,7 @@ namespace ClipLite
             _key = key;
 
             if (hWnd == IntPtr.Zero || key <= 0 || key > 255 || _modifiers == 0)
-                return true; // Explicitly disabled is a valid configuration.
+                return true;
 
             _registered = RegisterHotKey(hWnd, HOTKEY_ID,
                 (uint)_modifiers | MOD_NOREPEAT, (uint)key);
@@ -472,7 +585,6 @@ namespace ClipLite
             if ((keyData & Keys.Alt) != 0) modifiers |= (int)MOD_ALT;
             if ((keyData & Keys.Shift) != 0) modifiers |= (int)MOD_SHIFT;
 
-            // A Shift-only global hotkey would fire while typing capital letters.
             if ((modifiers & (int)(MOD_CONTROL | MOD_ALT)) == 0) return false;
 
             int vk = (int)code;
@@ -535,8 +647,129 @@ namespace ClipLite
             return false;
         }
     }
+
+    // ── PasteHelper (64-bit safe SendInput auto-paste) ──
+
+    internal static class PasteHelper
+    {
+        private const uint INPUT_KEYBOARD = 1;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
+        private const ushort VK_SHIFT = 0x10;
+        private const ushort VK_CONTROL = 0x11;
+        private const ushort VK_MENU = 0x12;
+        private const ushort VK_LSHIFT = 0xA0;
+        private const ushort VK_RSHIFT = 0xA1;
+        private const ushort VK_V = 0x56;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct INPUTUNION
+        {
+            [FieldOffset(0)] public MOUSEINPUT mi;
+            [FieldOffset(0)] public KEYBDINPUT ki;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT
+        {
+            public uint type;
+            public INPUTUNION u;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        public static IntPtr GetCurrentForegroundWindow()
+        {
+            try { return GetForegroundWindow(); }
+            catch { return IntPtr.Zero; }
+        }
+
+        public static void PasteToWindow(IntPtr targetHwnd)
+        {
+            if (targetHwnd != IntPtr.Zero && IsWindow(targetHwnd))
+            {
+                try { SetForegroundWindow(targetHwnd); }
+                catch { }
+            }
+
+            var timer = new Timer { Interval = 55 };
+            timer.Tick += delegate
+            {
+                timer.Stop();
+                timer.Dispose();
+                SendCtrlV();
+            };
+            timer.Start();
+        }
+
+        private static INPUT KeyInput(ushort vk, uint flags)
+        {
+            var inp = new INPUT();
+            inp.type = INPUT_KEYBOARD;
+            inp.u.ki.wVk = vk;
+            inp.u.ki.wScan = 0;
+            inp.u.ki.dwFlags = flags;
+            inp.u.ki.time = 0;
+            inp.u.ki.dwExtraInfo = IntPtr.Zero;
+            return inp;
+        }
+
+        private static void SendCtrlV()
+        {
+            try
+            {
+                var list = new List<INPUT>();
+
+                // Release modifier keys if physically held (e.g. Shift+Click or Ctrl+1)
+                ushort[] modifiers = new ushort[] { VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_MENU, VK_CONTROL };
+                for (int i = 0; i < modifiers.Length; i++)
+                {
+                    if ((GetAsyncKeyState(modifiers[i]) & 0x8000) != 0)
+                        list.Add(KeyInput(modifiers[i], KEYEVENTF_KEYUP));
+                }
+
+                list.Add(KeyInput(VK_CONTROL, 0));
+                list.Add(KeyInput(VK_V, 0));
+                list.Add(KeyInput(VK_V, KEYEVENTF_KEYUP));
+                list.Add(KeyInput(VK_CONTROL, KEYEVENTF_KEYUP));
+
+                INPUT[] arr = list.ToArray();
+                SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT)));
+            }
+            catch { }
+        }
+    }
 }
-
-
-
-

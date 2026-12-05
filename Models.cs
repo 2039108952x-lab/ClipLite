@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -22,15 +23,15 @@ namespace ClipLite
     public class ClipboardEntry
     {
         // Core fields (always present)
-        public string Id { get; set; }           // SHA1 hex of primary content
+        public string Id { get; set; }           // SHA256-16 hex or GUID
         public string Type { get; set; }         // "text" | "image" | "filelist" | "richtext" | "html"
-        public string Text { get; set; }         // Plain text fallback (always populated)
+        public string Text { get; set; }         // Plain text fallback
         public DateTime Timestamp { get; set; }
         public bool IsPinned { get; set; }
-        public long Size { get; set; }           // Storage bytes occupied
+        public long Size { get; set; }           // Storage / file bytes occupied
 
         // Image specifics
-        public string ImageFile { get; set; }    // "{hash}.png" in assets/
+        public string ImageFile { get; set; }    // "{hash}.png" or "{hash}.jpg" in assets/
         public int ImageWidth { get; set; }
         public int ImageHeight { get; set; }
 
@@ -47,8 +48,6 @@ namespace ClipLite
         public string HtmlFile { get; set; }
         public string AudioFile { get; set; }
 
-        // ------ Computed properties ------
-
         public ClipboardEntry()
         {
             Id = Guid.NewGuid().ToString("N");
@@ -61,7 +60,7 @@ namespace ClipLite
         public string[] GetFilePaths()
         {
             if (string.IsNullOrEmpty(FilePathsRaw)) return new string[0];
-            return FilePathsRaw.Split('\0');
+            return FilePathsRaw.Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
         }
 
         public void SetFilePaths(string[] paths)
@@ -72,42 +71,172 @@ namespace ClipLite
                 FilePathsRaw = string.Join("\0", paths);
         }
 
+        private static string CleanSingleLine(string input, int maxLen)
+        {
+            if (string.IsNullOrEmpty(input)) return "";
+            var sb = new StringBuilder(Math.Min(input.Length, maxLen + 8));
+            bool prevSpace = false;
+            for (int i = 0; i < input.Length; i++)
+            {
+                char c = input[i];
+                if (c == '\r' || c == '\n' || c == '\t' || c == ' ')
+                {
+                    if (!prevSpace && sb.Length > 0)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                    prevSpace = false;
+                }
+                if (sb.Length >= maxLen) break;
+            }
+            string res = sb.ToString().Trim();
+            if (input.Length > maxLen && res.Length >= maxLen - 1)
+                return res + "…";
+            return res;
+        }
+
+        private static string GetFileDisplayName(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            string trimmed = path.TrimEnd('\\', '/');
+            if (trimmed.Length == 0) return path;
+            string name = Path.GetFileName(trimmed);
+            return string.IsNullOrEmpty(name) ? trimmed : name;
+        }
+
+        public string FileExtBadge
+        {
+            get
+            {
+                var paths = GetFilePaths();
+                if (paths.Length == 0) return "FILE";
+                string first = paths[0].TrimEnd('\\', '/');
+                string ext = "";
+                try { ext = Path.GetExtension(first); }
+                catch { ext = ""; }
+
+                if (string.IsNullOrEmpty(ext))
+                {
+                    if (paths[0].EndsWith("\\") || paths[0].EndsWith("/"))
+                        return "DIR";
+                    return "FILE";
+                }
+                string clean = ext.TrimStart('.').ToUpperInvariant();
+                if (clean.Length > 4) clean = clean.Substring(0, 4);
+                return clean.Length == 0 ? "FILE" : clean;
+            }
+        }
+
+        public string CleanTitle
+        {
+            get
+            {
+                switch (Type)
+                {
+                    case "image":
+                        return ImageWidth > 0 && ImageHeight > 0
+                            ? (ImageWidth + " × " + ImageHeight + " · 图片截图")
+                            : "图片截图";
+
+                    case "filelist":
+                        var paths = GetFilePaths();
+                        if (paths.Length == 0) return "未知文件";
+                        string first = GetFileDisplayName(paths[0]);
+                        return paths.Length > 1
+                            ? (first + " 等 " + paths.Length + " 个文件")
+                            : first;
+
+                    case "richtext":
+                        string rtfText = !string.IsNullOrEmpty(RtfPreview) ? RtfPreview : Text;
+                        string cleanRtf = CleanSingleLine(rtfText, 300);
+                        return cleanRtf.Length > 0 ? cleanRtf : "富文本内容";
+
+                    case "html":
+                        string cleanHtml = CleanSingleLine(Text, 300);
+                        return cleanHtml.Length > 0 ? cleanHtml : "HTML 富文本";
+
+                    default:
+                        string cleanText = CleanSingleLine(Text, 300);
+                        return cleanText.Length > 0 ? cleanText : "（空白文本）";
+                }
+            }
+        }
+
+        public string MetaSubtitle
+        {
+            get
+            {
+                switch (Type)
+                {
+                    case "image":
+                        string imgExt = "PNG";
+                        if (!string.IsNullOrEmpty(ImageFile))
+                        {
+                            string e = Path.GetExtension(ImageFile).TrimStart('.').ToUpperInvariant();
+                            if (!string.IsNullOrEmpty(e)) imgExt = e;
+                        }
+                        return Size > 0
+                            ? (imgExt + " · " + FormatBytes(Size))
+                            : (imgExt + " 图片");
+
+                    case "filelist":
+                        var paths = GetFilePaths();
+                        if (paths.Length == 0) return "文件路径";
+                        string dir = "";
+                        try { dir = Path.GetDirectoryName(paths[0].TrimEnd('\\', '/')); }
+                        catch { dir = ""; }
+                        if (ShowFileDetails)
+                        {
+                            var parts = new List<string>();
+                            parts.Add(FileExtBadge + " 文件");
+                            if (Size > 0) parts.Add(FormatBytes(Size));
+                            if (!string.IsNullOrEmpty(dir)) parts.Add(dir);
+                            return string.Join(" · ", parts.ToArray());
+                        }
+                        return paths.Length > 1
+                            ? ("共 " + paths.Length + " 个项目" + (string.IsNullOrEmpty(dir) ? "" : " · " + dir))
+                            : (string.IsNullOrEmpty(dir) ? "文件路径" : dir);
+
+                    case "richtext":
+                    case "html":
+                        string fmt = Type == "html" ? "HTML 富文本" : "RTF 富文本";
+                        return Size > 0
+                            ? (fmt + " · " + FormatBytes(Size) + " · 保留原格式")
+                            : (fmt + " · 保留原格式");
+
+                    default:
+                        int len = (Text ?? "").Length;
+                        return len + " 字";
+                }
+            }
+        }
+
         public string PreviewText
         {
             get
             {
                 if (!string.IsNullOrEmpty(Text))
                 {
-                    string s = Text.Replace("\r\n", " ").Replace("\n", " ").Replace("\r", " ");
-                    return s.Length > 100 ? s.Substring(0, 100) + "..." : s;
+                    string s = CleanSingleLine(Text, 100);
+                    return s;
                 }
                 switch (Type)
                 {
                     case "image":
-                        string dims = (ImageWidth > 0) ? " (" + ImageWidth + "x" + ImageHeight + ")" : "";
-                        return "[图片]" + dims;
+                        return CleanTitle;
                     case "filelist":
-                        var paths = GetFilePaths();
-                        if (paths.Length == 0) return "[文件]";
-                        string first = Path.GetFileName(paths[0]);
-                        return paths.Length > 1
-                            ? "[" + paths.Length + " 个文件] " + first + " ..."
-                            : "[文件] " + first;
+                        return CleanTitle;
                     case "richtext":
-                        if (!string.IsNullOrEmpty(RtfPreview))
-                        {
-                            string s = RtfPreview.Replace("\r\n", " ").Replace("\n", " ");
-                            return s.Length > 100 ? s.Substring(0, 100) + "..." : s;
-                        }
-                        return "[富文本]";
-                    case "audio": return "[音频]";
+                        return CleanTitle;
+                    case "audio":
+                        return "[音频]";
                     case "html":
-                        if (!string.IsNullOrEmpty(Text))
-                        {
-                            string s = Text.Replace("\r\n", " ").Replace("\n", " ");
-                            return s.Length > 100 ? s.Substring(0, 100) + "..." : s;
-                        }
-                        return "[HTML]";
+                        return CleanTitle;
                     default:
                         return "";
                 }
@@ -143,21 +272,11 @@ namespace ClipLite
             }
         }
 
-        public string TypeIcon
+        public static string FormatBytes(long bytes)
         {
-            get
-            {
-                switch (Type)
-                {
-                    case "text": return "文";
-                    case "image": return "图";
-                    case "filelist": return "件";
-                    case "richtext": return "富";
-                    case "audio": return "音";
-                    case "html": return "H";
-                    default: return "?";
-                }
-            }
+            if (bytes < 1024) return bytes + " B";
+            if (bytes < 1024 * 1024) return Math.Round(bytes / 1024.0, 1) + " KB";
+            return Math.Round(bytes / (1024.0 * 1024.0), 1) + " MB";
         }
 
         public static string ComputeSha1(string text)
@@ -182,7 +301,7 @@ namespace ClipLite
     }
 
     // ──────────────────────────────────────────────────────────
-    //  SafeStorage — JSON Lines format with atomic writes, 
+    //  SafeStorage — JSON Lines format with atomic writes,
     //  rolling backups, asset dedup, and V1 migration
     // ──────────────────────────────────────────────────────────
 
@@ -209,6 +328,16 @@ namespace ClipLite
             Directory.CreateDirectory(_assetsDir);
         }
 
+        public SafeStorage(string customDataDir)
+        {
+            _dataDir = customDataDir;
+            _exeDir = Path.GetDirectoryName(customDataDir) ?? customDataDir;
+            _assetsDir = Path.Combine(_dataDir, "assets");
+            _indexFile = Path.Combine(_dataDir, "index.jsonl");
+
+            Directory.CreateDirectory(_assetsDir);
+        }
+
         public string DataDir { get { return _dataDir; } }
         public string AssetsDir { get { return _assetsDir; } }
         public string EncryptionKey { get; set; }
@@ -228,19 +357,15 @@ namespace ClipLite
             LastLoadFailed = false;
             LastLoadWasEncrypted = false;
 
-            // Try primary index, then backups
             for (int attempt = 0; attempt <= MaxBackups; attempt++)
             {
-                string path = (attempt == 0) ? _indexFile
-                            : IndexBakPath(attempt);
+                string path = (attempt == 0) ? _indexFile : IndexBakPath(attempt);
                 if (!File.Exists(path)) continue;
 
                 try
                 {
                     byte[] raw = File.ReadAllBytes(path);
 
-                    // Encrypted payloads are decrypted here — the write path has always
-                    // encrypted, so reading without this step silently produced an empty history.
                     if (IsEncryptedBlob(raw))
                     {
                         LastLoadWasEncrypted = true;
@@ -262,8 +387,6 @@ namespace ClipLite
                     string json = Encoding.UTF8.GetString(raw);
                     var entries = DeserializeLines(json);
 
-                    // An empty file is a legitimately cleared history; a non-empty file that
-                    // parses to nothing is corrupt, so fall through to the next backup.
                     if (entries.Count > 0 || json.Trim().Length == 0)
                     {
                         _lastSavedFingerprint = ComputeFingerprint(json);
@@ -272,7 +395,6 @@ namespace ClipLite
                 }
                 catch
                 {
-                    // Corrupted — try next backup
                     continue;
                 }
             }
@@ -284,16 +406,15 @@ namespace ClipLite
 
         public void Save(List<ClipboardEntry> entries)
         {
-            // A failed load leaves the in-memory list empty; writing it would destroy
-            // whatever is still on disk, so stay read-only until the user clears history.
             if (BlockWrites) return;
 
             try
             {
+                Directory.CreateDirectory(_assetsDir);
                 string json = SerializeLines(entries);
                 string fingerprint = ComputeFingerprint(json);
                 if (fingerprint == _lastSavedFingerprint && File.Exists(_indexFile))
-                    return; // Nothing changed — skip the write and the backup shuffle.
+                    return;
 
                 string tmpPath = _indexFile + ".tmp";
                 byte[] saveData = EncryptBytes(Encoding.UTF8.GetBytes(json));
@@ -301,7 +422,6 @@ namespace ClipLite
 
                 RollBackups();
 
-                // Atomic replace
                 if (File.Exists(_indexFile)) File.Delete(_indexFile);
                 File.Move(tmpPath, _indexFile);
 
@@ -313,15 +433,12 @@ namespace ClipLite
             }
         }
 
-        /// <summary>Content hash plus the current encryption state, so toggling encryption
-        /// always forces a rewrite even when the entries themselves did not change.</summary>
         private string ComputeFingerprint(string json)
         {
             return ClipboardEntry.ComputeSha1(json)
                 + "|" + (string.IsNullOrEmpty(EncryptionKey) ? "plain" : "enc");
         }
 
-        /// <summary>index → bak1 → bak2 → bak3, oldest dropped.</summary>
         private void RollBackups()
         {
             for (int i = MaxBackups - 1; i >= 0; i--)
@@ -339,7 +456,6 @@ namespace ClipLite
             }
         }
 
-        /// <summary>Delete index, backups and every asset. Used by the explicit "clear history" action.</summary>
         public void ClearAll()
         {
             BlockWrites = false;
@@ -370,7 +486,8 @@ namespace ClipLite
         public string SaveAsset(string hash, byte[] data, string extension)
         {
             if (data == null || data.Length > MaxFileSize) return null;
-            string filename = hash + extension;  // e.g. "abc123.png"
+            Directory.CreateDirectory(_assetsDir);
+            string filename = hash + extension;
             string path = Path.Combine(_assetsDir, filename);
             if (!File.Exists(path))
                 File.WriteAllBytes(path, data);
@@ -385,6 +502,30 @@ namespace ClipLite
             return File.ReadAllBytes(path);
         }
 
+        public string LoadRtfData(ClipboardEntry entry)
+        {
+            if (entry == null) return null;
+            if (!string.IsNullOrEmpty(entry.RtfData)) return entry.RtfData;
+            if (!string.IsNullOrEmpty(entry.RtfFile))
+            {
+                byte[] bytes = LoadAsset(entry.RtfFile);
+                if (bytes != null) return Encoding.UTF8.GetString(bytes);
+            }
+            return null;
+        }
+
+        public string LoadHtmlData(ClipboardEntry entry)
+        {
+            if (entry == null) return null;
+            if (!string.IsNullOrEmpty(entry.HtmlData)) return entry.HtmlData;
+            if (!string.IsNullOrEmpty(entry.HtmlFile))
+            {
+                byte[] bytes = LoadAsset(entry.HtmlFile);
+                if (bytes != null) return Encoding.UTF8.GetString(bytes);
+            }
+            return null;
+        }
+
         public void DeleteAsset(string filename)
         {
             if (string.IsNullOrEmpty(filename)) return;
@@ -392,7 +533,7 @@ namespace ClipLite
             try { if (File.Exists(path)) File.Delete(path); } catch { }
         }
 
-        // ── Orphan cleanup (call after startup load) ──
+        // ── Orphan cleanup ──
 
         public void CleanupOrphans(List<ClipboardEntry> entries)
         {
@@ -417,7 +558,7 @@ namespace ClipLite
             }
         }
 
-        // ── V1 → V2 migration ──
+        // ── V1 -> V2 migration ──
 
         public bool HasV1Data()
         {
@@ -431,17 +572,12 @@ namespace ClipLite
 
             try
             {
-                // Backup V1
                 string bak = v1Path + ".v1.bak";
                 File.Copy(v1Path, bak, overwrite: true);
 
-                // Read V1 (JSON array)
-                string json = File.ReadAllText(v1Path, Encoding.UTF8);
                 var oldStorage = new JsonStorage(v1Path);
-                // We load using the old JsonStorage format
                 var entries = oldStorage.Load();
 
-                // Convert to V2 format
                 foreach (var e in entries)
                 {
                     e.Type = "text";
@@ -450,12 +586,8 @@ namespace ClipLite
                     e.Size = Encoding.UTF8.GetByteCount(e.Text ?? "");
                 }
 
-                // Save as V2
                 Save(entries);
-
-                // Keep V1 backup, rename original
                 File.Move(v1Path, v1Path + ".migrated");
-
                 return entries;
             }
             catch
@@ -526,7 +658,7 @@ namespace ClipLite
                 sb.Append(",\"htmlData\":\"").Append(JsonEscape(e.HtmlData)).Append("\"");
             if (!string.IsNullOrEmpty(e.AudioFile))
                 sb.Append(",\"audioFile\":\"").Append(JsonEscape(e.AudioFile)).Append("\"");
-                if (!string.IsNullOrEmpty(e.HtmlFile))
+            if (!string.IsNullOrEmpty(e.HtmlFile))
                 sb.Append(",\"htmlFile\":\"").Append(JsonEscape(e.HtmlFile)).Append("\"");
 
             sb.Append("}");
@@ -585,10 +717,7 @@ namespace ClipLite
 
         private string IndexBakPath(int n)
         {
-            // returns index.bak1.jsonl, index.bak2.jsonl, etc.
-            return Path.Combine(
-                _exeDir,
-                "cliplite_data", "index.bak" + n + ".jsonl");
+            return Path.Combine(_dataDir, "index.bak" + n + ".jsonl");
         }
 
         // ── JSON helpers ──
@@ -609,6 +738,21 @@ namespace ClipLite
                     if (n == 'n') sb.Append('\n');
                     else if (n == 'r') sb.Append('\r');
                     else if (n == 't') sb.Append('\t');
+                    else if (n == '0') sb.Append('\0');
+                    else if (n == 'u' && i + 4 < json.Length)
+                    {
+                        string hex = json.Substring(i + 1, 4);
+                        int code;
+                        if (int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                        {
+                            sb.Append((char)code);
+                            i += 4;
+                        }
+                        else
+                        {
+                            sb.Append('u');
+                        }
+                    }
                     else sb.Append(n);
                 }
                 else if (c == '"') break;
@@ -646,8 +790,9 @@ namespace ClipLite
         {
             if (string.IsNullOrEmpty(s)) return "";
             var sb = new StringBuilder(s.Length);
-            foreach (char c in s)
+            for (int i = 0; i < s.Length; i++)
             {
+                char c = s[i];
                 switch (c)
                 {
                     case '"': sb.Append("\\\""); break;
@@ -655,12 +800,17 @@ namespace ClipLite
                     case '\n': sb.Append("\\n"); break;
                     case '\r': sb.Append("\\r"); break;
                     case '\t': sb.Append("\\t"); break;
-                    default: sb.Append(c); break;
+                    case '\0': sb.Append("\\u0000"); break;
+                    default:
+                        if (c < 0x20)
+                            sb.Append("\\u").Append(((int)c).ToString("x4"));
+                        else
+                            sb.Append(c);
+                        break;
                 }
             }
             return sb.ToString();
         }
-
 
         // ── Encryption ──
 
@@ -679,18 +829,18 @@ namespace ClipLite
             try
             {
                 byte[] key = Convert.FromBase64String(EncryptionKey);
-                using (var aes = System.Security.Cryptography.Aes.Create())
+                using (var aes = Aes.Create())
                 {
                     aes.KeySize = 256;
                     aes.Key = key;
                     aes.GenerateIV();
                     byte[] iv = aes.IV;
                     using (var transform = aes.CreateEncryptor())
-                    using (var ms = new System.IO.MemoryStream())
+                    using (var ms = new MemoryStream())
                     {
                         ms.Write(MagicEncrypt, 0, MagicEncrypt.Length);
                         ms.Write(iv, 0, iv.Length);
-                        using (var cs = new System.Security.Cryptography.CryptoStream(ms, transform, System.Security.Cryptography.CryptoStreamMode.Write))
+                        using (var cs = new CryptoStream(ms, transform, CryptoStreamMode.Write))
                         {
                             cs.Write(plaintext, 0, plaintext.Length);
                         }
@@ -701,8 +851,6 @@ namespace ClipLite
             catch { return plaintext; }
         }
 
-        /// <summary>Returns the plaintext, the input unchanged when it was never encrypted,
-        /// or null when it is encrypted but cannot be decrypted (missing/wrong key).</summary>
         private byte[] DecryptBytes(byte[] data)
         {
             if (data == null) return null;
@@ -712,7 +860,7 @@ namespace ClipLite
             try
             {
                 byte[] key = Convert.FromBase64String(EncryptionKey);
-                using (var aes = System.Security.Cryptography.Aes.Create())
+                using (var aes = Aes.Create())
                 {
                     aes.KeySize = 256;
                     aes.Key = key;
@@ -720,9 +868,9 @@ namespace ClipLite
                     Array.Copy(data, 4, iv, 0, 16);
                     aes.IV = iv;
                     using (var transform = aes.CreateDecryptor())
-                    using (var ms = new System.IO.MemoryStream())
+                    using (var ms = new MemoryStream())
                     {
-                        using (var cs = new System.Security.Cryptography.CryptoStream(ms, transform, System.Security.Cryptography.CryptoStreamMode.Write))
+                        using (var cs = new CryptoStream(ms, transform, CryptoStreamMode.Write))
                         {
                             cs.Write(data, 20, data.Length - 20);
                         }
@@ -732,7 +880,6 @@ namespace ClipLite
             }
             catch { return null; }
         }
-    // ── V1 backward-compatible storage (kept for migration) ──
     }
 
     public class JsonStorage
@@ -752,7 +899,6 @@ namespace ClipLite
                 string json = File.ReadAllText(_filePath, Encoding.UTF8);
                 if (json.TrimStart().StartsWith("["))
                     return DeserializeArray(json);
-                // JSON Lines (V2) — reuse SafeStorage parser
                 return SafeStorage.DeserializeLines(json);
             }
             catch
@@ -783,7 +929,7 @@ namespace ClipLite
         {
             try
             {
-            DateTime t;
+                DateTime t;
                 return new ClipboardEntry
                 {
                     Id = SafeStorage.ExtractStr(obj, "id") ?? Guid.NewGuid().ToString("N"),
@@ -797,9 +943,3 @@ namespace ClipLite
         }
     }
 }
-
-
-
-
-
-

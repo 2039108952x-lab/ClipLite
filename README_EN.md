@@ -1,225 +1,152 @@
-# ClipLite — Ultra-lightweight Clipboard Manager for Windows
+# ClipLite — Ultra-Lightweight Windows Clipboard Manager
 
-[![.NET Framework 4.8](https://img.shields.io/badge/.NET%20Framework-4.8-blue)](https://dotnet.microsoft.com/download/dotnet-framework/net48)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Downloads](https://img.shields.io/github/v/release/2039108952x-lab/ClipLite)](https://github.com/2039108952x-lab/ClipLite/releases)
+> [中文](README.md) | [English](README_EN.md)
+> [![.NET Framework 4.8](https://img.shields.io/badge/.NET%20Framework-4.8-blue)](https://dotnet.microsoft.com/download/dotnet-framework/net48)
+> [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+> [![Release](https://img.shields.io/github/v/release/2039108952x-lab/ClipLite)](https://github.com/2039108952x-lab/ClipLite/releases)
 
-**ClipLite** is a lightweight, portable clipboard manager for Windows. One single EXE — **about 84 KB** — no installer, no ads, instant launch.
-
-![ClipLite — ultra-lightweight clipboard manager](docs/hero.png)
-
-> [中文版](README.md) | [English](README_EN.md)
+![ClipLite v2.0 — Ultimate Clipboard Evolution](docs/hero.png)
 
 ## Download
 
-Download the ready-to-run **[ClipLite.exe](https://github.com/2039108952x-lab/ClipLite/releases/latest/download/ClipLite.exe)** (single file, about 84 KB) and double-click it — no installation or setup required. The source code is included in this repository.
+Download the ready-to-run **[ClipLite.exe](https://github.com/2039108952x-lab/ClipLite/releases/latest/download/ClipLite.exe)** (single portable EXE, **~153 KB** / `157,184` bytes) and double-click it — no installer, no ads, zero external dependencies. Full source code is included and compiles with a single command.
 
-- Requirements: Windows 10 / 11 (ships with .NET Framework 4.8); works on both 64-bit and 32-bit Windows
-- If SmartScreen shows "Windows protected your PC" on first launch, click "More info → Run anyway"; this is the normal prompt for an unsigned standalone app
-
----
-
-## Highlights
-
-| Metric | Value |
-|--------|-------|
-| EXE Size | **~84 KB** (single file) |
-| Launch Time | **< 50 ms** |
-| Hotkey Response | **Instant** (pre-created window) |
-| CPU Usage | **0%** (event-driven, no polling) |
-| Language | C# 5 |
-| Framework | .NET Framework 4.8 (built into Windows) |
-| UI | WinForms |
-| License | MIT |
+- **Requirements**: Windows 10 / 11 (ships with .NET Framework 4.8), works on both 64-bit and 32-bit systems
+- **First launch**: If SmartScreen prompts *"Windows protected your PC"*, click **More info → Run anyway** — normal for an unsigned open-source standalone executable
 
 ---
 
-## Features
+## Overview
 
-### 1. Automatic Clipboard Monitoring
-- Uses the system-level `WM_CLIPBOARDUPDATE` event — **zero CPU polling**
-- Captures text, images, file lists, RTF and HTML
-- Stores up to **500 entries**, removing the oldest when full
+ClipLite is a **Win11 Fluent, zero-polling, portable** clipboard manager built to replace Windows' built-in `Win + V`:
 
-### 2. Smart Dedup + Anti Loopback
-- Each entry gets a **SHA256 fingerprint** (first 16 chars)
-- Duplicate content is moved to the top instead of re-added
-- Copying from ClipLite itself does not create a feedback loop
+| Metric | v2.0.0 Measured |
+| ------ | --------------- |
+| EXE Size | **~153 KB** (`157,184` bytes, single file) |
+| Idle RAM | **8 ~ 14 MB** |
+| Startup | **< 50 ms** |
+| Hotkey Popup | **Instant** (pre-created window + Per-Monitor V2 High-DPI rendering) |
+| Idle CPU | **0%** (`WM_CLIPBOARDUPDATE` event-driven, zero polling) |
 
-### 3. Configurable Global Hotkey
-- `Ctrl + Shift + V` by default — change or disable it in **Settings → Global Hotkey**
-- Registered through Win32 `RegisterHotKey`, active system-wide
-- A tray balloon warns if the chosen combination is already taken
-- Keyboard: `↑ ↓` navigate · `Enter` copy & close · `Delete` remove · `Ctrl + P` pin · `Esc` close
+---
 
-### 4. Single-click Reuse
-- **One click** on any row copies it — no double-click required
-- Hover actions: copy / delete; right-click menu: copy, pin, delete
-- The window stays open after copying; close with `Esc` / `✕`, or switch to another app to hide it
-- Optional lightweight in-app toast on every successful copy (normal Ctrl+C and history reuse), not affected by Windows notification settings
-- Toast position can be switched between **near the content** and **bottom of the screen**; the choice is applied and saved immediately
+## Multi-View Preview
 
-### 5. Search & Filter
-- Real-time search over text, file paths, RTF previews and type names
-- Case-insensitive with yellow match highlighting
-- Type filter: All / Text / Image / Files / Rich text / HTML
+![ClipLite v2.0 Multi-View Preview](docs/showcase.png)
 
-### 6. Thumbnails & Pinning
-- Image entries render async thumbnails without blocking the UI
-- Pinned items stay at the top with an orange badge
-- Pin or unpin from the right-click menu / `Ctrl + P`
+---
 
-### 7. System Tray
-- Runs silently in the system tray
-- Right-click menu: Show History / Pause / Clear / Settings / Quit
-- Double-click the tray icon to open the history panel
-- A lightweight "ClipLite is running" toast appears at startup and shows the history hotkey
+## Key Features in v2.0
 
-### 8. Settings
-- Global hotkey capture
-- Capture mode: all formats or text only
-- Start with Windows
-- Excluded applications
-- Copy-success notification
-- Toast position: near the copied content or bottom-center of the screen (applied immediately)
-- AES-256 history encryption
-- Storage usage, entry count and data location
+### 1. Win11 Fluent Design & Dual Theme Engine
+- **Light & Dark Themes**: Automatically follows your Windows 11 system theme or lets you lock Light/Dark mode manually in Settings.
+- **Per-Monitor V2 High-DPI Crispness**: Sharp typography, vector icons, and anti-aliased GDI+ rounded cards on 1080p, 2K, and 4K displays.
+- **Native DWM Rounded Corners & Shadows**: Uses `DwmSetWindowAttribute` for native Win11 rounded frames and soft drop shadows.
 
-### 9. Data Persistence
-- History lives in `cliplite_data/` next to the EXE
-- `index.jsonl` stores the index; `assets/` stores images and large RTF/HTML payloads
-- Atomic writes with `index.bak1~3.jsonl` rolling backups
-- The index is AES-256 encrypted when encryption is enabled
-- Settings are stored in `cliplite_settings.json`
+### 2. Two-Line Summary Cards, Pill Filters & Highlight Search
+- **Rich Multi-Format Cards**: Captures plain text, images (with async thumbnails), file drops (with extension color badges and details), RTF, and HTML.
+- **Top Filter Pills**: One-click switch across `All`, `Text`, `Image`, `Files`, `Rich Text`, and `Pinned`.
+- **Instant Search Highlighting**: Press `Ctrl + F` or start typing to search text, file paths, RTF previews, and type names with yellow hit highlights and a sleek `5px` custom scrollbar.
+
+### 3. Direct Paste & Keyboard-First Workflow
+- **Click-to-Paste**: By default, clicking an item or pressing `Enter` copies it, restores the previous foreground window, and injects `Ctrl + V` (64-bit safe `SendInput`). You can switch back to *Copy only & keep panel open* in Settings.
+
+| Action | Shortcut / Interaction |
+| ------ | ---------------------- |
+| Toggle history panel | `Ctrl + Shift + V` (configurable or disableable) |
+| Direct paste / copy item | **Single-click** or `Enter` |
+| Paste / copy as plain text | **`Shift + Click`** or **`Shift + Enter`** |
+| Quick-select top 9 items | `Ctrl + 1` ~ `Ctrl + 9` |
+| Open preview & editor popup | `Space` or hover Preview icon |
+| Pin / Unpin item | `Ctrl + P` or hover / right-click menu |
+| Delete item | `Delete` or hover Delete button |
+| Focus search / Close panel | `Ctrl + F` / `Esc` |
+
+### 4. `Space` Preview & Inline Text Editor (`PreviewForm`)
+- Press `Space` or click the hover Preview icon to dock a sleek preview window beside the history panel:
+  - **Plain text**: Edit content directly and click **Save Changes** to update the entry in place.
+  - **Images**: Crisp enlarged preview with **Save Image As** (PNG / JPG).
+  - **Context Menu Extras**: *Open Containing Folder* for file items and *Open Link in Browser* for URLs.
+
+### 5. Multi-Monitor Adaptive Sizing & Free Edge Resizing
+- **1K / 4K Adaptive Sizing**: Automatically computes sensible bounds from the target monitor's working area and DPI so it stays compact on 1080p laptops and spacious on 4K displays.
+- **Border Resize + Presets**: Drag any edge or corner of the history panel to resize freely (remembers custom dimensions), or pick `Auto (Recommended)`, `Compact`, `Normal`, or `Large` under **Settings → Appearance & Toast**.
+
+### 6. Scrollable 3-Tab Settings & Non-Intrusive Toasts
+- **3-Tab Scrollable Settings**: Organized into *General & Behavior*, *Appearance & Toast*, and *Privacy & Storage*, each backed by a custom `5px` scrollbar for smooth vertical scrolling and easy future expansion.
+- **Full Control**: Click behavior toggle, full/text-only capture mode, file details toggle, Windows autostart (automatically clears Task Manager's `StartupApproved` disabled flag), tag-chip excluded apps list, configurable max entries (`50–5000`) & max total size (`10–500 MB`), *Open Data Folder*, and *Test Toast*.
+- **In-App Toast (`ToastForm`)**: Never steals focus and is never silenced by Windows Focus Assist; switchable between *Near cursor* and *Bottom center*.
+
+### 7. Rock-Solid Persistence & Fixes
+- **Multi-Stage Image Capture**: Extracts `PNG` → `DIB (BI_BITFIELDS)` → `GetImage()` → `Bitmap` cleanly into independent bitmaps (auto-falls back to 90% JPEG if PNG > 5 MB), eliminating empty shell image entries.
+- **Format Preservation & Pinned Safety**: Restores full `RTF` and `HTML` clipboard formats on reuse, prevents Excel cell snapshots from degrading to images, and skips pinned entries during count/size eviction.
+- **Encrypted Storage**: Stored locally under `cliplite_data/` (`index.jsonl` + `assets/`) with atomic writes, 3 rolling backups, and optional **AES-256 index encryption** (enters read-only protective mode if decryption fails).
 
 ---
 
 ## Project Structure
 
-```
+```text
 ClipLite/
-├── Program.cs           # Entry point + app orchestration
-├── Models.cs            # Data models + encrypted JSONL storage
-├── Services.cs          # Clipboard monitor + hotkey manager
-├── HistoryForm.cs       # History panel UI
-├── Settings.cs          # Settings model
-├── SettingsForm.cs      # Settings window UI
-├── ThumbnailCache.cs    # Async thumbnail cache (LRU)
-├── UiTheme.cs           # Palette, rounded panels, cue text box
-├── ToastForm.cs         # In-app copy-success toast
-├── build.bat            # One-click build script
-├── ClipLite.exe         # Build output (~84 KB)
-└── cliplite_data/       # Runtime data (generated)
+├── Program.cs              # Entry point, lifecycle & multi-screen/theme orchestration
+├── Models.cs               # Data models & SafeStorage (JSONL / AES-256 / rolling backups)
+├── Services.cs             # WM_CLIPBOARDUPDATE monitor, image extraction, HotkeyManager & PasteHelper
+├── HistoryForm.cs          # Win11 Fluent history panel (2-line cards, pill filters, edge resize)
+├── PreviewForm.cs          # Space preview & plain-text inline editor popup
+├── Settings.cs             # Settings serialization & backwards-compatible defaults
+├── SettingsForm.cs         # Scrollable 3-tab settings dialog with custom Fluent controls
+├── ThumbnailCache.cs       # Async thumbnail generator & LRU cache
+├── ToastForm.cs            # Non-activating dual-theme toast overlay
+├── UiTheme.cs              # Dual-theme palette, Per-Monitor DPI, DWM frame & custom controls
+├── build.bat               # One-click build script (system csc.exe)
+├── dist/ClipLite.exe       # Prebuilt standalone executable
+└── docs/                   # Hero banner & multi-view showcase screenshots
 ```
-
-### Architecture (3-Tier)
-
-| Layer | Components |
-|-------|-----------|
-| Presentation | `HistoryForm.cs`, `SettingsForm.cs`, `ToastForm.cs`, `UiTheme.cs` |
-| Business Logic | `Services.cs` — `ClipboardMonitor`, `HotkeyManager`; `Program.cs` — lifecycle |
-| Data | `Models.cs` — `ClipboardEntry`, `SafeStorage`; `Settings.cs` — settings persistence |
 
 ---
 
-## Quick Start
-
-### Option 1: Download & Run
-
-Download `ClipLite.exe` from [Releases](https://github.com/2039108952x-lab/ClipLite/releases), then run it.
-
-Press `Ctrl + Shift + V` to open the history panel.
-
-### Option 2: Build from Source
+## Build from Source
 
 ```bat
+git clone https://github.com/2039108952x-lab/ClipLite.git
 cd ClipLite
 build.bat
 ```
 
-Output: `ClipLite.exe` (~84 KB).
-
-**Requirements:** Windows 10/11 with .NET Framework 4.8 (pre-installed). Nothing else needed.
-
----
-
-## Tech Stack
-
-| Area | Choice |
-|------|--------|
-| Language | C# 5.0 |
-| Framework | .NET Framework 4.8 |
-| UI | WinForms |
-| Graphics | System.Drawing |
-| Compiler | csc.exe (built into Windows) |
-| Storage | JSON Lines + asset files |
-| Build | Single `build.bat` command |
-
----
-
-## FAQ
-
-**Q: How do I change the hotkey?**
-Open the tray menu **Settings → Global Hotkey**, click the field and press the new combination. Press `Backspace` to disable the global hotkey.
-
-**Q: Max history entries?**
-500 by default. Change `MaxEntries` in `Models.cs` or the settings model if you need a different limit.
-
-**Q: Where is the history stored?**
-Next to `ClipLite.exe`, in `cliplite_data/` (`index.jsonl` + `assets/`). Delete that folder to clear history.
-
-**Q: How do I auto-start on boot?**
-Enable **Start with Windows** in Settings; no manual shortcut needed.
-
-Note: if ClipLite is switched off in Task Manager's Startup apps list, Windows records a separate `StartupApproved` flag and skips the Run entry at logon even though the value still exists. The app clears that flag whenever autostart is enabled, so turning the setting back on is enough.
+Outputs `ClipLite.exe` (~`153 KB`) using the built-in .NET Framework 4.x `csc.exe` compiler — no Visual Studio or NuGet required.
 
 ---
 
 ## Changelog
 
+### v2.0.0 — 2026-12-06
+
+**Highlights**
+- **Win11 Fluent UI Overhaul**: Dual Light/Dark themes (follows Windows 11 system theme by default), DWM native rounded corners/shadows, and Per-Monitor V2 High-DPI crispness
+- **Two-Line History Cards**: Top type filter pills (including Pinned), `5px` custom scrollbar, file extension color badges, file metadata details, and `Ctrl+1~9` quick-select badges
+- **Click-to-Paste**: Click or press `Enter` to restore the previous window and paste via 64-bit safe `SendInput`, with `Shift` plain-text paste and an option to revert to copy-only
+- **Preview & Editor Popup (`PreviewForm`)**: Press `Space` or click Preview to edit plain text in place, inspect enlarged images, or save images to disk
+- **1K / 4K Adaptive Sizing & Free Edge Resize**: Automatically fits the target monitor's working area and DPI, supports dragging any border/corner to resize, and offers presets in Settings
+- **Scrollable 3-Tab Settings**: *General & Behavior*, *Appearance & Toast*, and *Privacy & Storage* with custom wheel-scrollable panels, live theme preview, tag-chip app exclusions, visual storage bar, and adjustable entry/size limits
+
+**Fixes**
+- Fixed high-DPI blurriness and clipped button borders caused by `Region` masking
+- Fixed `BI_BITFIELDS` DIB pixel offset and `MemoryStream` lifetime bugs; added native `PNG` stream capture and 90% JPEG fallback (> 5 MB), preventing empty `[Image]` shell entries
+- Fixed `RTF` / `HTML` reuse dropping rich formats and Excel multi-format copies degrading to plain images
+- Fixed eviction dropping pinned entries and implemented `MaxTotalSize` enforcement
+- Fixed missing `\0` JSON escaping (`\u0000`), `ShowFileDetails` default mismatch, and tray `HICON` handle disposal
+
 ### v1.1.2 — 2026-11-07
-
-**Release**
-
-- First GitHub Release with a directly downloadable `ClipLite.exe` asset (85,504 bytes, ~84 KB)
-- Download now points to the latest release; double-click to run, no installation or setup
-- New README hero image, plus system requirements and first-run SmartScreen notes
-- No code changes since v1.1.1
+- First GitHub Release with a direct single-file `ClipLite.exe` download (85,504 bytes)
 
 ### v1.1.1 — 2026-11-03
-
-**Fixed**
-
-- Auto-start not taking effect: Windows keeps Task Manager's disabled state as a separate flag under `StartupApproved`, so the `Run` value can exist and still never launch at logon. Enabling autostart now clears that flag as well
-- The `Run` value is quoted, so an install path containing spaces no longer launches the wrong target
-- The Chinese README now describes the real behaviour instead of asking for a Startup-folder shortcut
+- Fixed `StartupApproved` blocking autostart and quoted the `Run` registry path
 
 ### v1.1.0 — 2026-11-03
-
-**Added**
-
-- In-app copy toast (`ToastForm`): rounded self-drawn overlay with a success icon that fades in and out, never stealing focus — no longer relies on tray balloons that Windows notification settings can silence
-- Toast position switchable: follow the copied content (near the cursor) or sit centered at the bottom of the screen; the change applies immediately and is saved automatically
-- Startup notice: shows "ClipLite is running" once ready, with the global hotkey as subtitle, plus a tray hint when hotkey registration fails
-- History panel rebuild: image thumbnails, single-click copy, hover copy/delete, right-click pin/delete, type filter, search hit highlighting, empty state and full keyboard control
-- Settings rebuild: global hotkey capture, toast toggle and position, grouped cards, storage usage, and hotkey re-registration at runtime
-- Unified `UiTheme`: rounded panels and buttons, focus outlines, hover states
-- The history window now stays open after copying, and can be moved by dragging its title bar
-
-**Fixed**
-
-- Lost encrypted history: `ENCR` header is detected and decrypted on load, with the key injected before reading
-- Decryption failure now enters a protective mode that blocks overwrites and skips asset cleanup
-- Broken auto-start: `autoStart` is rewritten into `settings.json`, old configs without the field keep the default
-- Backup rotation error: extracted into `RollBackups`, fixing a missing-brace bug in the conditional branch
-- Save fingerprint now includes the encryption state, so disabling encryption rewrites plaintext immediately
-- Copy toast closing the history window: short suppression around the toast, while deliberate focus changes still hide it as before
-- Plain `Ctrl+C` and repeated copies not showing the toast
-- `Image` leak in the duplicate-image branch
-- Removed dead audio code and a null reference on the search path
+- Added `ToastForm`, redesigned history/settings panels, and added protective mode for encrypted histories
 
 ---
 
 ## License
 
-MIT
+[MIT](LICENSE)
